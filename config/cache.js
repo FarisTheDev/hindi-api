@@ -1,27 +1,44 @@
-// Simple in-memory cache implementation
+// Simple in-memory cache with in-flight request de-duplication.
 class Cache {
     constructor() {
         this.store = new Map();
+        this.pending = new Map();
+        this.generation = 0;
     }
 
     async getOrSet(fetchFunction, key, duration = 3600) {
-        const now = Date.now();
         const cached = this.store.get(key);
-
-        if (cached && now < cached.expires) {
+        if (cached && Date.now() < cached.expires) {
             return cached.value;
         }
 
-        const value = await fetchFunction();
-        this.store.set(key, {
-            value,
-            expires: now + (duration * 1000)
-        });
+        if (this.pending.has(key)) {
+            return this.pending.get(key);
+        }
 
-        // Clean up expired items
-        this.cleanup();
+        const generation = this.generation;
+        let pending;
+        pending = Promise.resolve()
+            .then(fetchFunction)
+            .then((value) => {
+                // A clear() invalidates work that started before the clear.
+                if (generation === this.generation) {
+                    this.store.set(key, {
+                        value,
+                        expires: Date.now() + (duration * 1000)
+                    });
+                    this.cleanup();
+                }
+                return value;
+            })
+            .finally(() => {
+                if (this.pending.get(key) === pending) {
+                    this.pending.delete(key);
+                }
+            });
 
-        return value;
+        this.pending.set(key, pending);
+        return pending;
     }
 
     cleanup() {
@@ -34,7 +51,9 @@ class Cache {
     }
 
     clear() {
+        this.generation += 1;
         this.store.clear();
+        this.pending.clear();
     }
 }
 

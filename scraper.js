@@ -1,289 +1,389 @@
 "use strict";
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.SatoruScraper = void 0;
-const axios_1 = __importDefault(require("axios"));
-const cheerio_1 = require("cheerio");
-const node_fetch_1 = __importDefault(require("node-fetch"));
-const headers_1 = require("./utils/headers");
-const cache_1 = require("./config/cache");
+
+const axios = require("axios");
+const cheerio = require("cheerio");
+const { headers: sharedHeaders } = require("./utils/headers");
+const { cache } = require("./config/cache");
+
+const DEFAULT_CACHE_DURATION = 3600;
+const REQUEST_TIMEOUT = 15000;
+const MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
+
+function encode(value) {
+    return encodeURIComponent(String(value));
+}
+
+function normalizeCacheConfig(cacheConfig, fallbackKey) {
+    const config = cacheConfig || {};
+    return {
+        key: config.key || fallbackKey,
+        duration: config.duration === undefined ? DEFAULT_CACHE_DURATION : config.duration
+    };
+}
+
+function slugify(value) {
+    return value
+        .toLowerCase()
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^\p{L}\p{N}\s-]/gu, "")
+        .trim()
+        .replace(/\s+/g, "-")
+        .replace(/-+/g, "-");
+}
+
+function absoluteUrl(value, baseUrl) {
+    if (!value) {
+        return "";
+    }
+
+    try {
+        return new URL(value, `${baseUrl}/`).href;
+    } catch (error) {
+        return value;
+    }
+}
+
+function responsePayload(data) {
+    if (typeof data === "string") {
+        return { status: true, html: data };
+    }
+    return data || {};
+}
+
+function failedStatus(status) {
+    return status === false || status === "false" || status === 0;
+}
+
+function labelledValue($, root, label) {
+    let value = "";
+    root.find(".fdi-item, .info-item, li").each((_, element) => {
+        if (value) {
+            return;
+        }
+        const text = $(element).text().trim();
+        const match = text.match(new RegExp(`^${label}\\s*[:：]?\\s*(.+)$`, "i"));
+        if (match) {
+            value = match[1].trim();
+        }
+    });
+    return value;
+}
+
+function hasNextPage($, currentPage) {
+    const pagination = $(".pre-pagination").first();
+    if (!pagination.length) {
+        return false;
+    }
+
+    let next = false;
+    pagination.find("a").each((_, element) => {
+        if (next) {
+            return;
+        }
+
+        const link = $(element);
+        const text = link.text().trim().toLowerCase();
+        const rel = (link.attr("rel") || "").toLowerCase().split(/\s+/);
+        const className = (link.attr("class") || "").toLowerCase().split(/\s+/);
+
+        if (rel.includes("next") || className.includes("next") || text === "next" || text === "›" || text === "»") {
+            next = true;
+            return;
+        }
+
+        const href = link.attr("href");
+        const dataPage = link.attr("data-page");
+        if (!href && !dataPage) {
+            return;
+        }
+
+        try {
+            const linkedPage = Number(dataPage || new URL(href, "http://localhost").searchParams.get("page"));
+            if (Number.isInteger(linkedPage) && linkedPage > currentPage) {
+                next = true;
+            }
+        } catch (error) {
+            // Ignore malformed pagination links and continue checking the others.
+        }
+    });
+
+    return next;
+}
 
 class SatoruScraper {
-    baseUrl;
-    headers;
-    constructor(baseUrl = 'https://satoru.one') {
-        this.baseUrl = baseUrl;
-        this.headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+    constructor(baseUrl = "https://satoru.one") {
+        this.baseUrl = String(baseUrl).replace(/\/+$/, "");
+        this.headers = { ...sharedHeaders };
+    }
+
+    async request(url, options = {}) {
+        return axios.get(url, {
+            timeout: REQUEST_TIMEOUT,
+            maxContentLength: MAX_RESPONSE_SIZE,
+            maxBodyLength: MAX_RESPONSE_SIZE,
+            ...options,
+            headers: {
+                ...this.headers,
+                ...(options.headers || {})
+            }
+        });
+    }
+
+    cacheOptions(cacheConfig, fallbackKey) {
+        const options = normalizeCacheConfig(cacheConfig, fallbackKey);
+        // The cache is shared by scraper instances, so include the upstream origin.
+        return {
+            ...options,
+            key: `${this.baseUrl}:${options.key}`
         };
     }
 
-    async createBrowser() {
-        throw new Error('Method not implemented.');
-    }
-
     async getAnimeInfo(animeId, cacheConfig) {
-        return cache_1.cache.getOrSet(async () => {
-            try {
-                const response = await axios_1.default.get(`${this.baseUrl}/watch/${animeId}`, {
-                    headers: this.headers
-                });
-                const $ = (0, cheerio_1.load)(response.data);
-                const title = $('.anime-info h1').text().trim();
-                const image = $('.anime-info img').attr('src') || '';
-                const description = $('.anime-info .description').text().trim();
-                const genres = $('.anime-info .genres a').map((_, el) => $(el).text().trim()).get();
-                const status = $('.anime-info .status').text().trim();
-                const type = $('.anime-info .type').text().trim();
-                const rating = $('.anime-info .rating').text().trim();
-                const releaseDate = $('.anime-info .released').text().trim();
-                return {
-                    id: animeId,
-                    title,
-                    image,
-                    description,
-                    genres,
-                    status,
-                    type,
-                    rating,
-                    releaseDate
-                };
-            }
-            catch (error) {
-                console.error('Error getting anime info:', error);
-                throw error;
-            }
-        }, cacheConfig.key, cacheConfig.duration);
-    }
-
-    async getEpisodeServers(episodeId, cacheConfig) {
-        return cache_1.cache.getOrSet(async () => {
-            try {
-                const response = await axios_1.default.get(`${this.baseUrl}/ajax/episode/servers?episodeId=${episodeId}`, { headers: this.headers });
-                if (!response.data.status) {
-                    throw new Error('Failed to get servers');
-                }
-                const $ = (0, cheerio_1.load)(response.data.html);
-                const servers = [];
-                $('.server-item').each((_, element) => {
-                    const $element = $(element);
-                    const id = $element.attr('data-id');
-                    const name = $element.find('a').text().trim();
-                    const type = $element.attr('data-type');
-                    if (id) {
-                        servers.push({ id, name, type });
+        const options = this.cacheOptions(cacheConfig, `info:${animeId}`);
+        return cache.getOrSet(async () => {
+            const response = await this.request(`${this.baseUrl}/watch/${encode(animeId)}`);
+            const $ = cheerio.load(response.data);
+            const info = $(".anime-info").first();
+            const root = info.length ? info : $.root();
+            const text = (selectors) => {
+                for (const selector of selectors) {
+                    const value = root.find(selector).first().text().trim();
+                    if (value) {
+                        return value;
                     }
-                });
-                return servers;
-            }
-            catch (error) {
-                console.error('Error getting episode servers:', error);
-                throw error;
-            }
-        }, cacheConfig.key, cacheConfig.duration);
+                }
+                return "";
+            };
+
+            const title = text(["h1", ".title"]) || $("meta[property='og:title']").attr("content")?.trim() || "";
+            const imageElement = root.find("img").first();
+            const image = imageElement.attr("data-src") || imageElement.attr("src") || $("meta[property='og:image']").attr("content") || "";
+            const description = text([".description", ".desc", "#description"]) || $("meta[name='description']").attr("content")?.trim() || "";
+            const genres = root.find(".genres a, .genre a").map((_, element) => $(element).text().trim()).get().filter(Boolean);
+
+            return {
+                id: String(animeId),
+                title,
+                image: absoluteUrl(image, this.baseUrl),
+                description,
+                genres,
+                status: text([".status"]) || labelledValue($, root, "Status"),
+                type: text([".type"]) || labelledValue($, root, "Type"),
+                rating: text([".rating"]) || labelledValue($, root, "Rating"),
+                releaseDate: text([".released", ".release-date", ".releasedate"]) || labelledValue($, root, "Released") || labelledValue($, root, "Release Date")
+            };
+        }, options.key, options.duration);
     }
 
-    async getStreamingUrl(serverId) {
-        try {
-            console.log('Getting source URL for server:', serverId);
-            const response = await axios_1.default.get(`${this.baseUrl}/ajax/episode/sources?id=${serverId}`, { headers: this.headers });
-            console.log('Source response:', response.data);
-            
-            if (!response.data || !response.data.link) {
-                throw new Error('Failed to get streaming URL');
+    async getEpisodeServers(episodeId, cacheConfig, requestOptions = {}) {
+        const options = this.cacheOptions(cacheConfig, `servers:${episodeId}`);
+        return cache.getOrSet(async () => {
+            const response = await this.request(
+                `${this.baseUrl}/ajax/episode/servers?episodeId=${encode(episodeId)}`,
+                requestOptions
+            );
+            const payload = responsePayload(response.data);
+            if (failedStatus(payload.status) || typeof payload.html !== "string") {
+                throw new Error("Failed to get servers");
             }
 
-            const initialUrl = response.data.link;
-            console.log('Initial URL:', initialUrl);
-
-            // Check if the URL is already an HLS stream
-            if (initialUrl.includes('.m3u8')) {
-                return [{
-                    url: initialUrl,
-                    quality: 'auto',
-                    isM3U8: true
-                }];
+            const $ = cheerio.load(payload.html);
+            let elements = $(".server-item");
+            if (!elements.length) {
+                elements = $("[data-id][data-type]");
             }
 
-            // If not HLS, fetch the page and look for embedded HLS
-            const pageResponse = await (0, node_fetch_1.default)(initialUrl);
-            const html = await pageResponse.text();
+            const servers = [];
+            elements.each((_, element) => {
+                const server = $(element);
+                const id = server.attr("data-id");
+                if (id === undefined || id === "") {
+                    return;
+                }
+                servers.push({
+                    id,
+                    name: server.find("a").first().text().trim() || server.attr("data-name") || server.text().trim(),
+                    type: server.attr("data-type") || server.attr("data-server-type") || ""
+                });
+            });
+            return servers;
+        }, options.key, options.duration);
+    }
 
-            // Try to find HLS stream in the page
-            const m3u8Match = html.match(/(?:"|')([^"']*?master\.m3u8[^"']*?)(?:"|')/i);
-            if (m3u8Match && m3u8Match[1]) {
-                const masterPlaylistUrl = m3u8Match[1];
-                return [{
-                    url: masterPlaylistUrl,
-                    quality: 'auto',
-                    isM3U8: true
-                }];
-            }
-
-            // If no HLS found, return as embed URL
-            return [{
-                url: initialUrl,
-                quality: 'auto',
-                isEmbed: true
-            }];
-
-        } catch (error) {
-            console.error('Error getting streaming URL:', error);
-            throw error;
+    async getStreamingUrl(serverId, referer) {
+        const requestOptions = referer ? { headers: { Referer: referer } } : {};
+        const response = await this.request(
+            `${this.baseUrl}/ajax/episode/sources?id=${encode(serverId)}`,
+            requestOptions
+        );
+        const data = response.data || {};
+        const link = data.link || data.url;
+        if (typeof link !== "string" || !link.trim()) {
+            throw new Error("Failed to get streaming URL");
         }
+
+        const initialUrl = absoluteUrl(link.trim(), this.baseUrl);
+        if (!/^https?:\/\//i.test(initialUrl)) {
+            throw new Error("Invalid streaming URL");
+        }
+
+        if (/\.m3u8(?:$|[?#])/i.test(initialUrl)) {
+            return [{ url: initialUrl, quality: "auto", isM3U8: true }];
+        }
+
+        const pageResponse = await this.request(initialUrl, {
+            ...requestOptions,
+            responseType: "text"
+        });
+        const html = typeof pageResponse.data === "string" ? pageResponse.data : "";
+        const m3u8Match = html.match(/(["'])((?:[^"']+?\.m3u8(?:[?#][^"']*)?))\1/i);
+        if (m3u8Match && m3u8Match[2]) {
+            const playlistPath = m3u8Match[2].replace(/\\\//g, "/").replace(/&amp;/g, "&");
+            const playlistUrl = absoluteUrl(playlistPath, initialUrl);
+            return [{ url: playlistUrl, quality: "auto", isM3U8: true }];
+        }
+
+        return [{ url: initialUrl, quality: "auto", isEmbed: true }];
     }
 
     async getVideoSources(animeId, episodeId, cacheConfig) {
-        return cache_1.cache.getOrSet(async () => {
-            try {
-                this.updateReferer(animeId, episodeId);
-                const servers = await this.getEpisodeServers(episodeId, {
-                    key: `servers:${episodeId}`,
-                    duration: cacheConfig.duration
-                });
-                if (!servers.length) {
-                    throw new Error('No servers found');
+        const options = this.cacheOptions(cacheConfig, `sources:${animeId}:${episodeId}`);
+        return cache.getOrSet(async () => {
+            const referer = this.updateReferer(animeId, episodeId);
+            const servers = await this.getEpisodeServers(episodeId, {
+                key: `servers:${episodeId}`,
+                duration: options.duration
+            }, { headers: { Referer: referer } });
+
+            if (!servers.length) {
+                throw new Error("No servers found");
+            }
+
+            const sources = await Promise.all(servers.map(async (server) => {
+                try {
+                    return await this.getStreamingUrl(server.id, referer);
+                } catch (error) {
+                    console.warn(`Failed to get source from server ${server.id}:`, error.message);
+                    return null;
                 }
-                const sources = await Promise.all(servers.map(async (server) => {
-                    try {
-                        return await this.getStreamingUrl(server.id);
-                    }
-                    catch (error) {
-                        console.warn(`Failed to get source from server ${server.id}:`, error);
-                        return null;
-                    }
-                }));
-                return sources.filter((source) => source !== null).flat();
-            }
-            catch (error) {
-                console.error('Error getting video sources:', error);
-                throw error;
-            }
-        }, cacheConfig.key, cacheConfig.duration);
+            }));
+            return sources.filter((source) => source !== null).flat();
+        }, options.key, options.duration);
     }
 
     async getEpisodes(animeId, cacheConfig) {
-        return cache_1.cache.getOrSet(async () => {
-            try {
-                const response = await axios_1.default.get(`${this.baseUrl}/ajax/episode/list/${animeId}`, {
-                    headers: this.headers
-                });
-
-                if (!response.data.status || !response.data.html) {
-                    throw new Error('Failed to get episodes list');
-                }
-
-                const $ = (0, cheerio_1.load)(response.data.html);
-                const episodes = [];
-
-                $('.ep-item').each((_, element) => {
-                    const $element = $(element);
-                    const id = $element.attr('data-id') || '';
-                    const number = parseInt($element.attr('data-number') || '0');
-                    const title = $element.find('.ep-name').attr('title')?.trim() || '';
-                    const japaneseTitle = $element.find('.ep-name').attr('data-jname')?.trim() || '';
-
-                    episodes.push({
-                        id,
-                        number,
-                        title,
-                        japaneseTitle
-                    });
-                });
-
-                return {
-                    episodes,
-                    totalEpisodes: episodes.length
-                };
-            } catch (error) {
-                console.error('Error getting episodes:', error);
-                throw error;
+        const options = this.cacheOptions(cacheConfig, `episodes:${animeId}`);
+        return cache.getOrSet(async () => {
+            const response = await this.request(`${this.baseUrl}/ajax/episode/list/${encode(animeId)}`);
+            const payload = responsePayload(response.data);
+            if (failedStatus(payload.status) || typeof payload.html !== "string") {
+                throw new Error("Failed to get episodes list");
             }
-        }, cacheConfig.key, cacheConfig.duration);
+
+            const $ = cheerio.load(payload.html);
+            let elements = $(".ep-item");
+            if (!elements.length) {
+                elements = $("[data-id][data-number]");
+            }
+
+            const episodes = [];
+            elements.each((index, element) => {
+                const episode = $(element);
+                const name = episode.find(".ep-name").first();
+                const parsedNumber = Number.parseInt(episode.attr("data-number") || "", 10);
+                episodes.push({
+                    id: episode.attr("data-id") || "",
+                    number: Number.isFinite(parsedNumber) ? parsedNumber : index + 1,
+                    title: name.attr("title")?.trim() || name.text().trim() || episode.attr("title")?.trim() || "",
+                    japaneseTitle: name.attr("data-jname")?.trim() || episode.find(".jp-name").first().text().trim()
+                });
+            });
+
+            return {
+                episodes,
+                totalEpisodes: episodes.length
+            };
+        }, options.key, options.duration);
     }
 
     async search(query, page = 1, cacheConfig) {
-        return cache_1.cache.getOrSet(async () => {
-            try {
-                const url = `${this.baseUrl}/filter?keyword=${encodeURIComponent(query)}`;
-                const response = await axios_1.default.get(url, { headers: this.headers });
-                const $ = (0, cheerio_1.load)(response.data);
-                const results = [];
-                $('.flw-item').each((i, el) => {
-                    const $el = $(el);
-                    const title = $el.find('.film-name .dynamic-name').text().trim();
-                    const image = $el.find('.film-poster-ahref').attr('href');
-                    const id = parseInt($el.find('.film-poster-ahref').data('id'));
-                    const type = $el.find('.fd-infor .fdi-item').first().text().trim();
+        if (typeof query !== "string" || !query.trim()) {
+            throw new Error("Query parameter is required");
+        }
+        const currentPage = Number(page);
+        if (!Number.isInteger(currentPage) || currentPage < 1) {
+            throw new Error("Page must be a positive integer");
+        }
 
-                    if (title && image && id) {
-                        // Convert title to URL-friendly format
-                        const urlTitle = title.toLowerCase()
-                            .replace(/[^a-z0-9\s-]/g, '')  // Remove special characters
-                            .replace(/\s+/g, '-')          // Replace spaces with hyphens
-                            .replace(/-+/g, '-')           // Replace multiple hyphens with single hyphen
-                            .trim();                       // Trim any leading/trailing hyphens
+        const options = this.cacheOptions(cacheConfig, `search:${query}:${currentPage}`);
+        return cache.getOrSet(async () => {
+            const url = `${this.baseUrl}/filter?keyword=${encode(query)}&page=${currentPage}`;
+            const response = await this.request(url);
+            const $ = cheerio.load(response.data);
+            const results = [];
 
-                        results.push({
-                            id,
-                            title: urlTitle,
-                            image,
-                            type
-                        });
-                    }
-                });
-                const hasNextPage = $('.pre-pagination .page-link').length > 0;
-                const currentPage = page;
-                const totalResults = parseInt($('.total-results').text().trim()) || undefined;
-                return {
-                    success: true,
-                    data: {
-                        results,
-                        currentPage,
-                        hasNextPage,
-                        totalResults
-                    }
-                };
-            }
-            catch (error) {
-                console.error('Error searching anime:', error);
-                return {
-                    success: false,
-                    error: error.message
-                };
-            }
-        }, cacheConfig.key, cacheConfig.duration);
+            $(".flw-item").each((_, element) => {
+                const item = $(element);
+                const poster = item.find(".film-poster-ahref").first();
+                const posterImage = item.find(".film-poster-img").first();
+                const image = posterImage.attr("data-src") || posterImage.attr("src") || poster.find("img").first().attr("data-src") || poster.find("img").first().attr("src") || item.find("img").first().attr("data-src") || item.find("img").first().attr("src") || "";
+                const idValue = poster.attr("data-id") || item.find("[data-id]").first().attr("data-id");
+                const id = Number.parseInt(idValue || "", 10);
+                const title = item.find(".film-name .dynamic-name").first().text().trim() || item.find(".film-name").first().text().trim() || poster.attr("title")?.trim() || "";
+                const type = item.find(".fd-infor .fdi-item").first().text().trim();
+
+                if (title && Number.isFinite(id)) {
+                    results.push({
+                        id,
+                        title: slugify(title),
+                        image: absoluteUrl(image, this.baseUrl),
+                        type
+                    });
+                }
+            });
+
+            const totalText = $(".total-results").first().text().trim() || $("[data-total-results]").first().attr("data-total-results") || "";
+            const parsedTotal = Number.parseInt(totalText.replace(/[^0-9-]/g, ""), 10);
+
+            return {
+                success: true,
+                data: {
+                    results,
+                    currentPage,
+                    hasNextPage: hasNextPage($, currentPage),
+                    totalResults: Number.isFinite(parsedTotal) ? parsedTotal : undefined
+                }
+            };
+        }, options.key, options.duration);
     }
 
     updateReferer(animeId, episodeId) {
-        this.headers.Referer = `${this.baseUrl}/watch/${animeId}?ep=${episodeId}`;
+        return `${this.baseUrl}/watch/${encode(animeId)}?ep=${encode(episodeId)}`;
     }
 
     async getSatoruAnimeId(title, cacheConfig) {
-        try {
-            const url = `${this.baseUrl}/watch/${title}`;
-            const response = await axios_1.default.get(url, {
-                headers: this.headers
-            });
-            const html = response.data;
-
-            const movieIdMatch = html.match(/const movieId = (\d+);/);
+        const options = this.cacheOptions(cacheConfig, `id:${title}`);
+        return cache.getOrSet(async () => {
+            const response = await this.request(`${this.baseUrl}/watch/${encode(title)}`);
+            const html = typeof response.data === "string" ? response.data : "";
+            const movieIdMatch = html.match(/\bmovieId\s*=\s*["']?(\d+)["']?\s*;?/);
             if (!movieIdMatch) {
-                throw new Error('Could not find anime ID');
+                throw new Error("Could not find anime ID");
             }
-
-            return parseInt(movieIdMatch[1]);
-        } catch (error) {
-            console.error('Error in getSatoruAnimeId:', error);
-            throw error;
-        }
+            return Number.parseInt(movieIdMatch[1], 10);
+        }, options.key, options.duration);
     }
 }
-exports.SatoruScraper = SatoruScraper;
+
+const defaultScraper = new SatoruScraper();
+
+function getSatoruAnimeId(title, cacheConfig) {
+    const scraper = this instanceof SatoruScraper ? this : defaultScraper;
+    return scraper.getSatoruAnimeId(title, cacheConfig);
+}
 
 module.exports = {
     SatoruScraper,
-    getSatoruAnimeId: SatoruScraper.prototype.getSatoruAnimeId
+    getSatoruAnimeId
 };
