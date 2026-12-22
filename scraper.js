@@ -1,13 +1,27 @@
 "use strict";
 
 const axios = require("axios");
-const cheerio = require("cheerio");
 const { headers: sharedHeaders } = require("./utils/headers");
 const { cache } = require("./config/cache");
 
 const DEFAULT_CACHE_DURATION = 3600;
 const REQUEST_TIMEOUT = 15000;
 const MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
+
+let cheerioPromise;
+
+// Vercel's CommonJS function loader cannot require Cheerio's ESM-only
+// parser dependencies. A dynamic import works in both local and serverless runtimes.
+async function loadHtml(html) {
+    if (!cheerioPromise) {
+        cheerioPromise = import("cheerio").catch((error) => {
+            cheerioPromise = undefined;
+            throw error;
+        });
+    }
+    const cheerio = await cheerioPromise;
+    return cheerio.load(html);
+}
 
 function encode(value) {
     return encodeURIComponent(String(value));
@@ -143,7 +157,7 @@ class SatoruScraper {
         const options = this.cacheOptions(cacheConfig, `info:${animeId}`);
         return cache.getOrSet(async () => {
             const response = await this.request(`${this.baseUrl}/watch/${encode(animeId)}`);
-            const $ = cheerio.load(response.data);
+            const $ = await loadHtml(response.data);
             const info = $(".anime-info").first();
             const root = info.length ? info : $.root();
             const text = (selectors) => {
@@ -188,7 +202,7 @@ class SatoruScraper {
                 throw new Error("Failed to get servers");
             }
 
-            const $ = cheerio.load(payload.html);
+            const $ = await loadHtml(payload.html);
             let elements = $(".server-item");
             if (!elements.length) {
                 elements = $("[data-id][data-type]");
@@ -281,7 +295,7 @@ class SatoruScraper {
                 throw new Error("Failed to get episodes list");
             }
 
-            const $ = cheerio.load(payload.html);
+            const $ = await loadHtml(payload.html);
             let elements = $(".ep-item");
             if (!elements.length) {
                 elements = $("[data-id][data-number]");
@@ -320,7 +334,7 @@ class SatoruScraper {
         return cache.getOrSet(async () => {
             const url = `${this.baseUrl}/filter?keyword=${encode(query)}&page=${currentPage}`;
             const response = await this.request(url);
-            const $ = cheerio.load(response.data);
+            const $ = await loadHtml(response.data);
             const results = [];
 
             $(".flw-item").each((_, element) => {
