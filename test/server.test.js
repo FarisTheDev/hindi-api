@@ -5,6 +5,7 @@ const { once } = require("node:events");
 const { test } = require("node:test");
 const express = require("express");
 const app = require("../server");
+const { createHealthCheck } = app;
 const { createApiRouter } = require("../api");
 
 async function withServer(application, run) {
@@ -27,13 +28,6 @@ test("the exported app serves health and documentation without starting on impor
             message: "Satoru Anime API is running"
         });
 
-        const apiHealth = await fetch(`${baseUrl}/api/health`);
-        assert.equal(apiHealth.status, 200);
-        assert.deepEqual(await apiHealth.json(), {
-            status: "ok",
-            message: "Satoru Anime API is running"
-        });
-
         const docs = await fetch(`${baseUrl}/docs/`);
         assert.equal(docs.status, 200);
         assert.match(await docs.text(), /Swagger UI/);
@@ -41,6 +35,52 @@ test("the exported app serves health and documentation without starting on impor
         const missing = await fetch(`${baseUrl}/not-a-route`);
         assert.equal(missing.status, 404);
         assert.deepEqual(await missing.json(), { success: false, error: "Not Found" });
+    });
+});
+
+test("API health reports upstream availability and blocking", async () => {
+    let requestedUrl;
+    const healthyApp = express();
+    healthyApp.get("/api/health", createHealthCheck({
+        baseUrl: "http://upstream.invalid",
+        async request(url) {
+            requestedUrl = url;
+            return { status: 200 };
+        }
+    }));
+
+    await withServer(healthyApp, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/health`);
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), {
+            status: "ok",
+            message: "Satoru Anime API is running",
+            upstream: "ok",
+            upstreamStatus: 200
+        });
+        assert.equal(requestedUrl, "http://upstream.invalid/anime/tv");
+    });
+
+    const blockedError = new Error("Request failed with status code 403");
+    blockedError.isAxiosError = true;
+    blockedError.response = { status: 403 };
+    const blockedApp = express();
+    blockedApp.get("/api/health", createHealthCheck({
+        baseUrl: "http://upstream.invalid",
+        async request() {
+            throw blockedError;
+        }
+    }));
+
+    await withServer(blockedApp, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/health`);
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), {
+            status: "degraded",
+            message: "Satoru Anime API upstream is unavailable",
+            upstream: "blocked",
+            upstreamStatus: 403
+        });
     });
 });
 
