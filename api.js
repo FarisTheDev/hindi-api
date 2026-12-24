@@ -5,18 +5,57 @@ const DEFAULT_CACHE_CONFIG = {
     duration: 3600 // 1 hour in seconds
 };
 
+function normalizeError(err) {
+    const upstreamStatus = Number.isInteger(err.response?.status) ? err.response.status : undefined;
+    const isUpstreamError = err.isAxiosError || err.isUpstreamError || upstreamStatus !== undefined;
+
+    if (isUpstreamError) {
+        const timedOut = err.code === "ECONNABORTED" || err.code === "ETIMEDOUT";
+        const status = timedOut ? 504 : upstreamStatus === 404 ? 404 : upstreamStatus === 429 ? 503 : 502;
+        let message = "Upstream request failed";
+        if (upstreamStatus) {
+            message = `Upstream request failed with status ${upstreamStatus}`;
+        } else if (timedOut) {
+            message = "Upstream request timed out";
+        } else if (err.isUpstreamError && err.message) {
+            message = err.message;
+        }
+
+        return {
+            status,
+            body: {
+                success: false,
+                error: message,
+                ...(upstreamStatus ? { upstreamStatus } : {})
+            }
+        };
+    }
+
+    return {
+        status: err.status || err.statusCode || 500,
+        body: {
+            success: false,
+            error: err.message || "Internal Server Error"
+        }
+    };
+}
+
 function createApiRouter(scraper = new SatoruScraper()) {
     const router = express.Router();
 
     const errorHandler = (err, req, res, next) => {
-        console.error(err);
         if (res.headersSent) {
             return next(err);
         }
-        res.status(err.status || err.statusCode || 500).json({
-            success: false,
-            error: err.message || "Internal Server Error"
+
+        const { status, body } = normalizeError(err);
+        // Log a concise diagnostic instead of dumping Axios request headers/config.
+        console.error("Request failed:", {
+            message: err.message,
+            upstreamStatus: err.response?.status,
+            url: err.config?.url
         });
+        res.status(status).json(body);
     };
 
     // Search anime

@@ -27,6 +27,13 @@ test("the exported app serves health and documentation without starting on impor
             message: "Satoru Anime API is running"
         });
 
+        const apiHealth = await fetch(`${baseUrl}/api/health`);
+        assert.equal(apiHealth.status, 200);
+        assert.deepEqual(await apiHealth.json(), {
+            status: "ok",
+            message: "Satoru Anime API is running"
+        });
+
         const docs = await fetch(`${baseUrl}/docs/`);
         assert.equal(docs.status, 200);
         assert.match(await docs.text(), /Swagger UI/);
@@ -90,5 +97,58 @@ test("API routes preserve the documented response envelopes and validate search 
 
         const id = await fetch(`${baseUrl}/api/id/example-anime`);
         assert.deepEqual(await id.json(), { success: true, data: { id: 123 } });
+    });
+});
+
+test("upstream parser and timeout failures use gateway errors", async () => {
+    const timeoutError = new Error("timeout of 15000ms exceeded");
+    timeoutError.isAxiosError = true;
+    timeoutError.code = "ETIMEDOUT";
+    const parserError = new Error("Failed to get episodes list");
+    parserError.isUpstreamError = true;
+    const api = express();
+    api.use("/api", createApiRouter({
+        async search(query) {
+            throw query === "timeout" ? timeoutError : parserError;
+        }
+    }));
+
+    await withServer(api, async (baseUrl) => {
+        const timeout = await fetch(`${baseUrl}/api/search?query=timeout`);
+        assert.equal(timeout.status, 504);
+        assert.deepEqual(await timeout.json(), {
+            success: false,
+            error: "Upstream request timed out"
+        });
+
+        const parser = await fetch(`${baseUrl}/api/search?query=parser`);
+        assert.equal(parser.status, 502);
+        assert.deepEqual(await parser.json(), {
+            success: false,
+            error: "Failed to get episodes list"
+        });
+    });
+});
+
+test("upstream failures return a structured gateway error", async () => {
+    const upstreamError = new Error("Request failed with status code 403");
+    upstreamError.isAxiosError = true;
+    upstreamError.response = { status: 403 };
+    upstreamError.config = { url: "https://upstream.invalid/filter" };
+    const api = express();
+    api.use("/api", createApiRouter({
+        async search() {
+            throw upstreamError;
+        }
+    }));
+
+    await withServer(api, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/search?query=naruto`);
+        assert.equal(response.status, 502);
+        assert.deepEqual(await response.json(), {
+            success: false,
+            error: "Upstream request failed with status 403",
+            upstreamStatus: 403
+        });
     });
 });
