@@ -14,15 +14,42 @@
   "paths": {
     "/api/health": {
       "get": {
-        "summary": "Health check",
+        "summary": "Deep health check",
         "responses": {
           "200": {
-            "description": "Service is healthy",
+            "description": "Upstream catalogue is reachable",
             "content": {
               "application/json": {
                 "example": {
                   "status": "ok",
-                  "message": "Satoru Anime API is running"
+                  "message": "Satoru Anime API is running",
+                  "upstream": "ok",
+                  "upstreamStatus": 200
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upstream is blocked or unavailable",
+            "content": {
+              "application/json": {
+                "example": {
+                  "status": "degraded",
+                  "message": "Satoru Anime API upstream is unavailable",
+                  "upstream": "blocked",
+                  "upstreamStatus": 403
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Upstream request timed out",
+            "content": {
+              "application/json": {
+                "example": {
+                  "status": "degraded",
+                  "message": "Satoru Anime API upstream timed out",
+                  "upstream": "unavailable"
                 }
               }
             }
