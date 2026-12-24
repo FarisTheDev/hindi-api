@@ -3,7 +3,7 @@
   "info": {
     "title": "Satoru Anime API",
     "version": "1.0.0",
-    "description": "API for scraping and retrieving anime information from Satoru"
+    "description": "API for scraping and retrieving anime information from Satoru. Language fields are included when exposed by upstream markup; Hindi results and servers are prioritized."
   },
   "servers": [
     {
@@ -12,6 +12,24 @@
     }
   ],
   "paths": {
+    "/api/health": {
+      "get": {
+        "summary": "Health check",
+        "responses": {
+          "200": {
+            "description": "Service is healthy",
+            "content": {
+              "application/json": {
+                "example": {
+                  "status": "ok",
+                  "message": "Satoru Anime API is running"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/search": {
       "get": {
         "summary": "Search for anime",
@@ -32,7 +50,8 @@
             "description": "Page number for pagination",
             "schema": {
               "type": "integer",
-              "default": 1
+              "default": 1,
+              "minimum": 1
             }
           }
         ],
@@ -49,7 +68,10 @@
                         "id": 123,
                         "title": "example-anime",
                         "image": "https://example.com/image.jpg",
-                        "type": "TV"
+                        "type": "TV",
+                        "languages": ["en", "hi", "jp"],
+                        "hindi": true,
+                        "hindiEpisodes": 48
                       }
                     ],
                     "currentPage": 1,
@@ -93,7 +115,10 @@
                     "status": "Ongoing",
                     "type": "TV",
                     "rating": "PG-13",
-                    "releaseDate": "2023"
+                    "releaseDate": "2023",
+                    "languages": ["en", "hi", "jp"],
+                    "hindi": true,
+                    "hindiEpisodes": 48
                   }
                 }
               }
@@ -129,7 +154,10 @@
                         "id": "ep1",
                         "number": 1,
                         "title": "Episode 1",
-                        "japaneseTitle": "エピソード 1"
+                        "japaneseTitle": "エピソード 1",
+                        "languages": ["hi"],
+                        "hindi": true,
+                        "hindiEpisodes": 2
                       }
                     ],
                     "totalEpisodes": 12
@@ -166,7 +194,9 @@
                     {
                       "id": "server1",
                       "name": "Server 1",
-                      "type": "direct"
+                      "type": "direct",
+                      "languages": ["hi"],
+                      "hindi": true
                     }
                   ]
                 }
@@ -201,7 +231,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Video sources",
+            "description": "Video sources, with known Hindi servers prioritized",
             "content": {
               "application/json": {
                 "example": {
@@ -210,7 +240,10 @@
                     {
                       "url": "https://example.com/video.m3u8",
                       "quality": "auto",
-                      "isM3U8": true
+                      "isM3U8": true,
+                      "serverId": "server1",
+                      "languages": ["hi"],
+                      "hindi": true
                     }
                   ]
                 }
@@ -263,7 +296,12 @@
           },
           "error": {
             "type": "string",
-            "example": "Error message"
+            "example": "Upstream request failed with status 403"
+          },
+          "upstreamStatus": {
+            "type": "integer",
+            "description": "HTTP status returned by the upstream service, when available",
+            "example": 403
           }
         }
       }

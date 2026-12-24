@@ -12,13 +12,15 @@ app.disable("x-powered-by");
 app.use(cors());
 app.use(express.json());
 
-// Health check endpoint
-app.get("/", (req, res) => {
+// Health check endpoints
+const healthCheck = (req, res) => {
     res.json({
         status: "ok",
         message: "Satoru Anime API is running"
     });
-});
+};
+app.get("/", healthCheck);
+app.get("/api/health", healthCheck);
 
 // API Documentation
 app.use("/docs", swaggerUi.serve, swaggerUi.setup(apiDocs));

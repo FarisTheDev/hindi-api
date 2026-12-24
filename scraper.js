@@ -1,13 +1,27 @@
 "use strict";
 
 const axios = require("axios");
-const cheerio = require("cheerio");
 const { headers: sharedHeaders } = require("./utils/headers");
 const { cache } = require("./config/cache");
 
 const DEFAULT_CACHE_DURATION = 3600;
 const REQUEST_TIMEOUT = 15000;
 const MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
+
+let cheerioPromise;
+
+// Vercel's CommonJS function loader cannot require Cheerio's ESM-only
+// parser dependencies. A dynamic import works in both local and serverless runtimes.
+async function loadHtml(html) {
+    if (!cheerioPromise) {
+        cheerioPromise = import("cheerio").catch((error) => {
+            cheerioPromise = undefined;
+            throw error;
+        });
+    }
+    const cheerio = await cheerioPromise;
+    return cheerio.load(html);
+}
 
 function encode(value) {
     return encodeURIComponent(String(value));
@@ -44,6 +58,69 @@ function absoluteUrl(value, baseUrl) {
     }
 }
 
+// Cheerio 1.2/css-select 5 passes arrays of context nodes to domutils'
+// removeSubsets(). Scoping each query to one element avoids that vulnerable
+// multi-context path without changing the selectors used by the scraper.
+function scopedSelector(selector) {
+    return selector.split(",").map((part) => {
+        const value = part.trim();
+        return /^:scope\b/.test(value) ? value : `:scope ${value}`;
+    }).join(", ");
+}
+
+function findWithin($, root, selector) {
+    const scoped = scopedSelector(selector);
+    const found = [];
+
+    root.each((_, element) => {
+        let context = $(element);
+        if (context[0]?.type === "root") {
+            context = context.children().filter((__, child) => child.name === "html").first();
+        }
+        if (context.length) {
+            for (const match of context.find(scoped).toArray()) {
+                found.push(match);
+            }
+        }
+    });
+
+    return $(found);
+}
+
+function findInDocument($, selector) {
+    return findWithin($, $.root(), selector);
+}
+
+// domutils 3's textContent() is recursive. Use the same text semantics with an
+// explicit stack so deeply nested upstream markup cannot overflow the call stack.
+function textOf(value) {
+    const nodes = Array.isArray(value)
+        ? value
+        : typeof value?.toArray === "function" ? value.toArray() : [value];
+    const stack = [];
+    let text = "";
+
+    for (let index = nodes.length - 1; index >= 0; index -= 1) {
+        stack.push(nodes[index]);
+    }
+    while (stack.length) {
+        const node = stack.pop();
+        if (!node || node.type === "comment") {
+            continue;
+        }
+        if (node.type === "text") {
+            text += node.data;
+            continue;
+        }
+        if (node.children) {
+            for (let index = node.children.length - 1; index >= 0; index -= 1) {
+                stack.push(node.children[index]);
+            }
+        }
+    }
+    return text;
+}
+
 function responsePayload(data) {
     if (typeof data === "string") {
         return { status: true, html: data };
@@ -55,13 +132,122 @@ function failedStatus(status) {
     return status === false || status === "false" || status === 0;
 }
 
+function upstreamError(message) {
+    const error = new Error(message);
+    error.isUpstreamError = true;
+    return error;
+}
+
+const LANGUAGE_CODES = "en|hi|jp|kn|ml|ta|te|bn";
+const LANGUAGE_ORDER = LANGUAGE_CODES.split("|");
+const LANGUAGE_KEYWORDS = {
+    english: "en",
+    hindi: "hi",
+    japanese: "jp",
+    kannada: "kn",
+    malayalam: "ml",
+    tamil: "ta",
+    telugu: "te",
+    bengali: "bn"
+};
+const LANGUAGE_SELECTOR = [
+    "[data-languages]", "[data-language]", "[data-lang]", "[data-dub]", "[data-audio]",
+    ".languages", ".language", ".langs", ".lang", ".fd-infor", ".fdi-item", ".info-item"
+].join(", ");
+const LANGUAGE_ATTRIBUTES = ["data-languages", "data-language", "data-lang", "data-dub", "data-audio"];
+
+function sortedLanguages(languages) {
+    return [...languages].sort((a, b) => LANGUAGE_ORDER.indexOf(a) - LANGUAGE_ORDER.indexOf(b));
+}
+
+function languageInfoFromText(value, { countsOnly = false } = {}) {
+    const text = String(value || "").toLowerCase();
+    const languages = new Set();
+    let hindiEpisodes;
+    let match;
+
+    const pairPattern = new RegExp(`\\b(${LANGUAGE_CODES})\\s*:\\s*(\\d+)\\b`, "gi");
+    while ((match = pairPattern.exec(text)) !== null) {
+        const count = Number(match[2]);
+        if (count > 0) {
+            languages.add(match[1]);
+        }
+        if (match[1] === "hi") {
+            hindiEpisodes = count;
+        }
+    }
+
+    if (!countsOnly) {
+        const withoutPairs = text.replace(new RegExp(`\\b(?:${LANGUAGE_CODES})\\s*:\\s*\\d+\\b`, "gi"), " ");
+        const codePattern = new RegExp(`\\b(${LANGUAGE_CODES})\\b`, "gi");
+        while ((match = codePattern.exec(withoutPairs)) !== null) {
+            languages.add(match[1]);
+        }
+
+        for (const [keyword, code] of Object.entries(LANGUAGE_KEYWORDS)) {
+            if (new RegExp(`\\b${keyword}\\b`, "i").test(text)) {
+                languages.add(code);
+            }
+        }
+    }
+
+    return {
+        languages: sortedLanguages(languages),
+        ...(hindiEpisodes === undefined ? {} : { hindiEpisodes })
+    };
+}
+
+function languageInfoFromNodes($, root, includeText = false) {
+    const texts = [];
+    const collect = (node) => {
+        texts.push(textOf(node));
+        for (const attribute of LANGUAGE_ATTRIBUTES) {
+            const value = node.attr(attribute);
+            if (value) {
+                texts.push(value);
+            }
+        }
+    };
+
+    findWithin($, root, LANGUAGE_SELECTOR).each((_, element) => collect($(element)));
+    for (const attribute of LANGUAGE_ATTRIBUTES) {
+        const value = root.attr(attribute);
+        if (value) {
+            texts.push(value);
+        }
+    }
+    if (includeText) {
+        texts.push(textOf(root));
+    }
+    return languageInfoFromText(texts.join(" "));
+}
+
+function addLanguageInfo(target, info) {
+    if (!info.languages.length && info.hindiEpisodes === undefined) {
+        return target;
+    }
+    if (info.languages.length) {
+        target.languages = info.languages;
+    }
+    target.hindi = info.languages.includes("hi");
+    if (info.hindiEpisodes !== undefined) {
+        target.hindiEpisodes = info.hindiEpisodes;
+    }
+    return target;
+}
+
+function languageRank(value) {
+    // Keep the upstream order for everything except explicitly Hindi entries.
+    return value.hindi === true ? 0 : 1;
+}
+
 function labelledValue($, root, label) {
     let value = "";
-    root.find(".fdi-item, .info-item, li").each((_, element) => {
+    findWithin($, root, ".fdi-item, .info-item, li").each((_, element) => {
         if (value) {
             return;
         }
-        const text = $(element).text().trim();
+        const text = textOf($(element)).trim();
         const match = text.match(new RegExp(`^${label}\\s*[:：]?\\s*(.+)$`, "i"));
         if (match) {
             value = match[1].trim();
@@ -71,19 +257,19 @@ function labelledValue($, root, label) {
 }
 
 function hasNextPage($, currentPage) {
-    const pagination = $(".pre-pagination").first();
+    const pagination = findInDocument($, ".pre-pagination").first();
     if (!pagination.length) {
         return false;
     }
 
     let next = false;
-    pagination.find("a").each((_, element) => {
+    findWithin($, pagination, "a").each((_, element) => {
         if (next) {
             return;
         }
 
         const link = $(element);
-        const text = link.text().trim().toLowerCase();
+        const text = textOf(link).trim().toLowerCase();
         const rel = (link.attr("rel") || "").toLowerCase().split(/\s+/);
         const className = (link.attr("class") || "").toLowerCase().split(/\s+/);
 
@@ -112,8 +298,9 @@ function hasNextPage($, currentPage) {
 }
 
 class SatoruScraper {
-    constructor(baseUrl = "https://satoru.one") {
-        this.baseUrl = String(baseUrl).replace(/\/+$/, "");
+    // SATORU_BASE_URL can select a mirror or a local integration-test origin.
+    constructor(baseUrl = process.env.SATORU_BASE_URL || "https://satoru.one") {
+        this.baseUrl = String(baseUrl).trim().replace(/\/+$/, "");
         this.headers = { ...sharedHeaders };
     }
 
@@ -143,12 +330,12 @@ class SatoruScraper {
         const options = this.cacheOptions(cacheConfig, `info:${animeId}`);
         return cache.getOrSet(async () => {
             const response = await this.request(`${this.baseUrl}/watch/${encode(animeId)}`);
-            const $ = cheerio.load(response.data);
-            const info = $(".anime-info").first();
+            const $ = await loadHtml(response.data);
+            const info = findInDocument($, ".anime-info").first();
             const root = info.length ? info : $.root();
             const text = (selectors) => {
                 for (const selector of selectors) {
-                    const value = root.find(selector).first().text().trim();
+                    const value = textOf(findWithin($, root, selector).first()).trim();
                     if (value) {
                         return value;
                     }
@@ -156,13 +343,21 @@ class SatoruScraper {
                 return "";
             };
 
-            const title = text(["h1", ".title"]) || $("meta[property='og:title']").attr("content")?.trim() || "";
-            const imageElement = root.find("img").first();
-            const image = imageElement.attr("data-src") || imageElement.attr("src") || $("meta[property='og:image']").attr("content") || "";
-            const description = text([".description", ".desc", "#description"]) || $("meta[name='description']").attr("content")?.trim() || "";
-            const genres = root.find(".genres a, .genre a").map((_, element) => $(element).text().trim()).get().filter(Boolean);
+            const title = text(["h1", ".title"]) || findInDocument($, "meta[property='og:title']").attr("content")?.trim() || "";
+            const imageElement = findWithin($, root, "img").first();
+            const image = imageElement.attr("data-src") || imageElement.attr("src") || findInDocument($, "meta[property='og:image']").attr("content") || "";
+            const description = text([".description", ".desc", "#description"]) || findInDocument($, "meta[name='description']").attr("content")?.trim() || "";
+            const genres = findWithin($, root, ".genres a, .genre a").map((_, element) => textOf($(element)).trim()).get().filter(Boolean);
+            const scopedLanguageInfo = info.length ? languageInfoFromNodes($, root) : { languages: [] };
+            const hasScopedLanguageInfo = scopedLanguageInfo.languages.length > 0 || scopedLanguageInfo.hindiEpisodes !== undefined;
+            // Counted pairs are specific enough to use as a fallback only when the
+            // main info container has no language data of its own. This avoids
+            // attributing languages from recommended anime to the main title.
+            const languageInfo = hasScopedLanguageInfo
+                ? scopedLanguageInfo
+                : languageInfoFromText(typeof response.data === "string" ? response.data : "", { countsOnly: true });
 
-            return {
+            return addLanguageInfo({
                 id: String(animeId),
                 title,
                 image: absoluteUrl(image, this.baseUrl),
@@ -172,7 +367,7 @@ class SatoruScraper {
                 type: text([".type"]) || labelledValue($, root, "Type"),
                 rating: text([".rating"]) || labelledValue($, root, "Rating"),
                 releaseDate: text([".released", ".release-date", ".releasedate"]) || labelledValue($, root, "Released") || labelledValue($, root, "Release Date")
-            };
+            }, languageInfo);
         }, options.key, options.duration);
     }
 
@@ -185,13 +380,13 @@ class SatoruScraper {
             );
             const payload = responsePayload(response.data);
             if (failedStatus(payload.status) || typeof payload.html !== "string") {
-                throw new Error("Failed to get servers");
+                throw upstreamError("Failed to get servers");
             }
 
-            const $ = cheerio.load(payload.html);
-            let elements = $(".server-item");
+            const $ = await loadHtml(payload.html);
+            let elements = findInDocument($, ".server-item");
             if (!elements.length) {
-                elements = $("[data-id][data-type]");
+                elements = findInDocument($, "[data-id][data-type]");
             }
 
             const servers = [];
@@ -201,13 +396,13 @@ class SatoruScraper {
                 if (id === undefined || id === "") {
                     return;
                 }
-                servers.push({
+                servers.push(addLanguageInfo({
                     id,
-                    name: server.find("a").first().text().trim() || server.attr("data-name") || server.text().trim(),
+                    name: textOf(findWithin($, server, "a").first()).trim() || server.attr("data-name") || textOf(server).trim(),
                     type: server.attr("data-type") || server.attr("data-server-type") || ""
-                });
+                }, languageInfoFromNodes($, server, true)));
             });
-            return servers;
+            return servers.sort((a, b) => languageRank(a) - languageRank(b));
         }, options.key, options.duration);
     }
 
@@ -220,12 +415,12 @@ class SatoruScraper {
         const data = response.data || {};
         const link = data.link || data.url;
         if (typeof link !== "string" || !link.trim()) {
-            throw new Error("Failed to get streaming URL");
+            throw upstreamError("Failed to get streaming URL");
         }
 
         const initialUrl = absoluteUrl(link.trim(), this.baseUrl);
         if (!/^https?:\/\//i.test(initialUrl)) {
-            throw new Error("Invalid streaming URL");
+            throw upstreamError("Invalid streaming URL");
         }
 
         if (/\.m3u8(?:$|[?#])/i.test(initialUrl)) {
@@ -257,18 +452,34 @@ class SatoruScraper {
             }, { headers: { Referer: referer } });
 
             if (!servers.length) {
-                throw new Error("No servers found");
+                throw upstreamError("No servers found");
             }
 
-            const sources = await Promise.all(servers.map(async (server) => {
+            const rankedServers = [...servers].sort((a, b) => languageRank(a) - languageRank(b));
+            const failures = [];
+            const sources = await Promise.all(rankedServers.map(async (server) => {
                 try {
-                    return await this.getStreamingUrl(server.id, referer);
+                    const serverSources = await this.getStreamingUrl(server.id, referer);
+                    return serverSources.map((source) => ({
+                        ...source,
+                        serverId: server.id,
+                        ...(server.languages || server.hindi !== undefined ? {
+                            ...(server.languages ? { languages: server.languages } : {}),
+                            hindi: server.hindi,
+                            ...(server.hindiEpisodes !== undefined ? { hindiEpisodes: server.hindiEpisodes } : {})
+                        } : {})
+                    }));
                 } catch (error) {
+                    failures.push(error);
                     console.warn(`Failed to get source from server ${server.id}:`, error.message);
                     return null;
                 }
             }));
-            return sources.filter((source) => source !== null).flat();
+            const flattened = sources.filter((source) => source !== null).flat();
+            if (!flattened.length && failures.length) {
+                throw failures[0];
+            }
+            return flattened;
         }, options.key, options.duration);
     }
 
@@ -278,26 +489,26 @@ class SatoruScraper {
             const response = await this.request(`${this.baseUrl}/ajax/episode/list/${encode(animeId)}`);
             const payload = responsePayload(response.data);
             if (failedStatus(payload.status) || typeof payload.html !== "string") {
-                throw new Error("Failed to get episodes list");
+                throw upstreamError("Failed to get episodes list");
             }
 
-            const $ = cheerio.load(payload.html);
-            let elements = $(".ep-item");
+            const $ = await loadHtml(payload.html);
+            let elements = findInDocument($, ".ep-item");
             if (!elements.length) {
-                elements = $("[data-id][data-number]");
+                elements = findInDocument($, "[data-id][data-number]");
             }
 
             const episodes = [];
             elements.each((index, element) => {
                 const episode = $(element);
-                const name = episode.find(".ep-name").first();
+                const name = findWithin($, episode, ".ep-name").first();
                 const parsedNumber = Number.parseInt(episode.attr("data-number") || "", 10);
-                episodes.push({
+                episodes.push(addLanguageInfo({
                     id: episode.attr("data-id") || "",
                     number: Number.isFinite(parsedNumber) ? parsedNumber : index + 1,
-                    title: name.attr("title")?.trim() || name.text().trim() || episode.attr("title")?.trim() || "",
-                    japaneseTitle: name.attr("data-jname")?.trim() || episode.find(".jp-name").first().text().trim()
-                });
+                    title: name.attr("title")?.trim() || textOf(name).trim() || episode.attr("title")?.trim() || "",
+                    japaneseTitle: name.attr("data-jname")?.trim() || textOf(findWithin($, episode, ".jp-name").first()).trim()
+                }, languageInfoFromNodes($, episode)));
             });
 
             return {
@@ -320,30 +531,33 @@ class SatoruScraper {
         return cache.getOrSet(async () => {
             const url = `${this.baseUrl}/filter?keyword=${encode(query)}&page=${currentPage}`;
             const response = await this.request(url);
-            const $ = cheerio.load(response.data);
+            const $ = await loadHtml(response.data);
             const results = [];
 
-            $(".flw-item").each((_, element) => {
+            findInDocument($, ".flw-item").each((_, element) => {
                 const item = $(element);
-                const poster = item.find(".film-poster-ahref").first();
-                const posterImage = item.find(".film-poster-img").first();
-                const image = posterImage.attr("data-src") || posterImage.attr("src") || poster.find("img").first().attr("data-src") || poster.find("img").first().attr("src") || item.find("img").first().attr("data-src") || item.find("img").first().attr("src") || "";
-                const idValue = poster.attr("data-id") || item.find("[data-id]").first().attr("data-id");
+                const poster = findWithin($, item, ".film-poster-ahref").first();
+                const posterImage = findWithin($, item, ".film-poster-img").first();
+                const posterImageElement = findWithin($, poster, "img").first();
+                const itemImage = findWithin($, item, "img").first();
+                const image = posterImage.attr("data-src") || posterImage.attr("src") || posterImageElement.attr("data-src") || posterImageElement.attr("src") || itemImage.attr("data-src") || itemImage.attr("src") || "";
+                const idValue = poster.attr("data-id") || findWithin($, item, "[data-id]").first().attr("data-id");
                 const id = Number.parseInt(idValue || "", 10);
-                const title = item.find(".film-name .dynamic-name").first().text().trim() || item.find(".film-name").first().text().trim() || poster.attr("title")?.trim() || "";
-                const type = item.find(".fd-infor .fdi-item").first().text().trim();
+                const title = textOf(findWithin($, item, ".film-name .dynamic-name").first()).trim() || textOf(findWithin($, item, ".film-name").first()).trim() || poster.attr("title")?.trim() || "";
+                const type = textOf(findWithin($, item, ".fd-infor .fdi-item").first()).trim();
 
                 if (title && Number.isFinite(id)) {
-                    results.push({
+                    results.push(addLanguageInfo({
                         id,
                         title: slugify(title),
                         image: absoluteUrl(image, this.baseUrl),
                         type
-                    });
+                    }, languageInfoFromNodes($, item)));
                 }
             });
+            results.sort((a, b) => languageRank(a) - languageRank(b));
 
-            const totalText = $(".total-results").first().text().trim() || $("[data-total-results]").first().attr("data-total-results") || "";
+            const totalText = textOf(findInDocument($, ".total-results").first()).trim() || findInDocument($, "[data-total-results]").first().attr("data-total-results") || "";
             const parsedTotal = Number.parseInt(totalText.replace(/[^0-9-]/g, ""), 10);
 
             return {
@@ -369,7 +583,7 @@ class SatoruScraper {
             const html = typeof response.data === "string" ? response.data : "";
             const movieIdMatch = html.match(/\bmovieId\s*=\s*["']?(\d+)["']?\s*;?/);
             if (!movieIdMatch) {
-                throw new Error("Could not find anime ID");
+                throw upstreamError("Could not find anime ID");
             }
             return Number.parseInt(movieIdMatch[1], 10);
         }, options.key, options.duration);

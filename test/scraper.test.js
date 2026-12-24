@@ -26,6 +26,45 @@ before(async () => {
         const url = new URL(req.url, "http://localhost");
         requests.push({ path: url.pathname, query: url.searchParams });
 
+        if (url.pathname === "/filter" && url.searchParams.get("keyword") === "zero-hindi") {
+            return sendHtml(res, `
+                <div class="flw-item">
+                    <a class="film-poster-ahref" data-id="790" href="/watch/zero-hindi"><img src="/zero.jpg"></a>
+                    <div class="film-name"><a class="dynamic-name">Zero Hindi</a></div>
+                    <div class="fd-infor"><span class="languages">en:35 | hi:0</span></div>
+                </div>
+            `);
+        }
+
+        if (url.pathname === "/filter" && url.searchParams.get("keyword") === "indexed-languages") {
+            return sendHtml(res, `
+                <div class="flw-item">
+                    <a class="film-poster-ahref" data-id="789" href="/watch/indexed-anime"><img src="/indexed.jpg"></a>
+                    <div class="film-name"><a class="dynamic-name">Indexed Anime</a></div>
+                    <div class="fd-infor"><span class="fdi-item">TV</span><span>multi , en , hi , jp , ta , te</span></div>
+                </div>
+            `);
+        }
+
+        if (url.pathname === "/filter" && url.searchParams.get("keyword") === "languages") {
+            return sendHtml(res, `
+                <div class="flw-item">
+                    <a class="film-poster-ahref" data-id="456" href="/watch/another-anime">
+                        <img class="film-poster-img" src="https://cdn.example.com/another.jpg">
+                    </a>
+                    <div class="film-name"><a class="dynamic-name">Another Anime</a></div>
+                    <div class="fd-infor"><span class="fdi-item">Movie</span><span class="languages">en, hi:48, jp</span></div>
+                </div>
+                <div class="flw-item">
+                    <a class="film-poster-ahref" data-id="123" href="/watch/example-anime">
+                        <img class="film-poster-img" src="/images/example.jpg">
+                    </a>
+                    <div class="film-name"><a class="dynamic-name">Example Anime!</a></div>
+                    <div class="fd-infor"><span class="fdi-item">TV</span><span class="languages">en, jp</span></div>
+                </div>
+            `);
+        }
+
         if (url.pathname === "/filter") {
             return sendHtml(res, `
                 <div class="flw-item">
@@ -47,6 +86,27 @@ before(async () => {
             `);
         }
 
+        if (url.pathname === "/watch/deep-anime") {
+            const depth = 5000;
+            return sendHtml(res, `
+                <div class="anime-info">
+                    <h1>Deep Anime</h1>
+                    <div class="description">${"<div>".repeat(depth)}deep text${"</div>".repeat(depth)}</div>
+                    <div class="languages">en, hi</div>
+                </div>
+            `);
+        }
+
+        if (url.pathname === "/watch/indexed-anime") {
+            return sendHtml(res, `
+                <div class="anime-info">
+                    <h1>Indexed Anime</h1>
+                    <div class="metadata">multi:24 | en:18 | hi:18 | jp:18 | ta:18 | te:18</div>
+                </div>
+                <div class="recommended"><span class="languages">en , jp</span></div>
+            `);
+        }
+
         if (url.pathname === "/watch/example-anime") {
             return sendHtml(res, `
                 <div class="anime-info">
@@ -54,6 +114,7 @@ before(async () => {
                     <img src="/placeholder.jpg" data-src="/images/info.jpg">
                     <div class="description">A description</div>
                     <div class="genres"><a>Action</a><a>Adventure</a></div>
+                    <div class="languages">en:35 | hi:48 | jp:35</div>
                     <span class="status">Ongoing</span>
                     <span class="type">TV</span>
                     <span class="rating">PG-13</span>
@@ -65,6 +126,13 @@ before(async () => {
 
         if (url.pathname === "/watch/id-title") {
             return sendHtml(res, "<script>const movieId = '456';</script>");
+        }
+
+        if (url.pathname === "/ajax/episode/list/language") {
+            return sendJson(res, {
+                status: true,
+                html: '<div class="ep-item" data-id="ep-hi" data-number="1"><span class="ep-name" title="Hindi Episode"></span><span class="languages">hi:2</span></div>'
+            });
         }
 
         if (url.pathname === "/ajax/episode/list/123") {
@@ -82,18 +150,32 @@ before(async () => {
         }
 
         if (url.pathname === "/ajax/episode/servers") {
+            if (url.searchParams.get("episodeId") === "rank") {
+                return sendJson(res, {
+                    status: true,
+                    html: `
+                        <div class="server-item" data-id="server-en" data-type="direct" data-language="en"><a>English Server</a></div>
+                        <div class="server-item" data-id="server-hi" data-type="direct" data-language="hi"><a>Hindi Server</a></div>
+                    `
+                });
+            }
             return sendJson(res, {
                 status: true,
-                html: '<div class="server-item" data-id="server-1" data-type="direct"><a>Server 1</a></div>'
+                html: '<div class="server-item" data-id="server-1" data-type="direct" data-language="hi"><a>Server 1</a></div>'
             });
         }
 
         if (url.pathname === "/ajax/episode/sources") {
-            return sendJson(res, { link: "/embed/server-1" });
+            return sendJson(res, { link: `/embed/${url.searchParams.get("id")}` });
         }
 
         if (url.pathname === "/embed/server-1") {
             return sendHtml(res, '<script>const source = "/media/master.m3u8?token=abc";</script>');
+        }
+
+        if (url.pathname === "/embed/server-en" || url.pathname === "/embed/server-hi") {
+            const serverName = url.pathname.split("/").pop();
+            return sendHtml(res, `<script>const source = "/media/${serverName}.m3u8?token=abc";</script>`);
         }
 
         res.writeHead(404);
@@ -140,12 +222,24 @@ test("anime information and ID lookup use the watch page", async () => {
     assert.equal(info.image, `${baseUrl}/images/info.jpg`);
     assert.deepEqual(info.genres, ["Action", "Adventure"]);
     assert.equal(info.releaseDate, "2023");
+    assert.deepEqual(info.languages, ["en", "hi", "jp"]);
+    assert.equal(info.hindi, true);
+    assert.equal(info.hindiEpisodes, 48);
 
     const firstId = await scraper.getSatoruAnimeId("id-title");
     const secondId = await scraper.getSatoruAnimeId("id-title");
     assert.equal(firstId, 456);
     assert.equal(secondId, 456);
     assert.equal(requests.filter((request) => request.path === "/watch/id-title").length, 1);
+});
+
+test("deep upstream markup does not overflow recursive text extraction", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    const info = await scraper.getAnimeInfo("deep-anime");
+
+    assert.equal(info.title, "Deep Anime");
+    assert.equal(info.description, "deep text");
+    assert.equal(info.hindi, true);
 });
 
 test("episodes and servers are parsed from upstream HTML", async () => {
@@ -160,7 +254,18 @@ test("episodes and servers are parsed from upstream HTML", async () => {
         title: "Episode 1",
         japaneseTitle: "エピソード 1"
     });
-    assert.deepEqual(servers, [{ id: "server-1", name: "Server 1", type: "direct" }]);
+    assert.deepEqual(servers, [{
+        id: "server-1",
+        name: "Server 1",
+        type: "direct",
+        languages: ["hi"],
+        hindi: true
+    }]);
+
+    const languageEpisodes = await scraper.getEpisodes("language");
+    assert.deepEqual(languageEpisodes.episodes[0].languages, ["hi"]);
+    assert.equal(languageEpisodes.episodes[0].hindi, true);
+    assert.equal(languageEpisodes.episodes[0].hindiEpisodes, 2);
 });
 
 test("video sources resolve relative playlist URLs", async () => {
@@ -170,10 +275,92 @@ test("video sources resolve relative playlist URLs", async () => {
     assert.deepEqual(sources, [{
         url: `${baseUrl}/media/master.m3u8?token=abc`,
         quality: "auto",
-        isM3U8: true
+        isM3U8: true,
+        serverId: "server-1",
+        languages: ["hi"],
+        hindi: true
     }]);
     const sourceRequest = requests.find((request) => request.path === "/ajax/episode/sources");
     assert.equal(sourceRequest.query.get("id"), "server-1");
+});
+
+test("language metadata is exposed and Hindi results are ranked first", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    const result = await scraper.search("languages");
+
+    assert.deepEqual(result.data.results.map((item) => item.id), [456, 123]);
+    assert.deepEqual(result.data.results[0].languages, ["en", "hi", "jp"]);
+    assert.equal(result.data.results[0].hindi, true);
+    assert.equal(result.data.results[0].hindiEpisodes, 48);
+    assert.deepEqual(result.data.results[1].languages, ["en", "jp"]);
+    assert.equal(result.data.results[1].hindi, false);
+});
+
+test("indexed language lists and counted multi-language metadata are parsed", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    const result = await scraper.search("indexed-languages");
+
+    assert.deepEqual(result.data.results[0].languages, ["en", "hi", "jp", "ta", "te"]);
+    assert.equal(result.data.results[0].hindi, true);
+
+    const info = await scraper.getAnimeInfo("indexed-anime");
+    assert.deepEqual(info.languages, ["en", "hi", "jp", "ta", "te"]);
+    assert.equal(info.hindi, true);
+    assert.equal(info.hindiEpisodes, 18);
+});
+
+test("zero Hindi counts do not mark an item as Hindi", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    const result = await scraper.search("zero-hindi");
+
+    assert.deepEqual(result.data.results[0].languages, ["en"]);
+    assert.equal(result.data.results[0].hindi, false);
+    assert.equal(result.data.results[0].hindiEpisodes, 0);
+});
+
+test("video sources prioritize Hindi servers and retain server metadata", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    const servers = await scraper.getEpisodeServers("rank");
+    assert.deepEqual(servers.map((server) => server.id), ["server-hi", "server-en"]);
+
+    const sources = await scraper.getVideoSources("123", "rank");
+
+    assert.deepEqual(sources.map((source) => source.serverId), ["server-hi", "server-en"]);
+    assert.equal(sources[0].hindi, true);
+    assert.deepEqual(sources[0].languages, ["hi"]);
+    assert.equal(sources[1].hindi, false);
+    assert.deepEqual(sources[1].languages, ["en"]);
+});
+
+test("video source failures are not returned as successful empty results", async () => {
+    const scraper = new SatoruScraper(baseUrl);
+    scraper.getEpisodeServers = async () => [{ id: "broken-server" }];
+    scraper.getStreamingUrl = async () => {
+        const error = new Error("Request failed with status code 403");
+        error.isAxiosError = true;
+        error.response = { status: 403 };
+        throw error;
+    };
+
+    await assert.rejects(
+        () => scraper.getVideoSources("123", "broken"),
+        (error) => error.isAxiosError === true && error.response.status === 403
+    );
+});
+
+test("the upstream origin can be configured with SATORU_BASE_URL", async () => {
+    const previousOrigin = process.env.SATORU_BASE_URL;
+    process.env.SATORU_BASE_URL = baseUrl;
+    try {
+        const scraper = new SatoruScraper();
+        assert.equal(await scraper.getSatoruAnimeId("id-title"), 456);
+    } finally {
+        if (previousOrigin === undefined) {
+            delete process.env.SATORU_BASE_URL;
+        } else {
+            process.env.SATORU_BASE_URL = previousOrigin;
+        }
+    }
 });
 
 test("invalid search pages are rejected", async () => {
